@@ -1,6 +1,6 @@
 id = "Carmen"
 name = "Carmen"
-version = "1.2.0"
+version = "1.2.1"
 main_exe = "Carmen.exe"
 icon = "build/icon.ico"
 accent = "#a78bfa"
