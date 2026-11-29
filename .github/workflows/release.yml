@@ -66,7 +66,7 @@ jobs:
       - name: Stage application payload
         shell: pwsh
         run: |
-           $ErrorActionPreference = "Stop"
+          $ErrorActionPreference = "Stop"
           if (Test-Path stage) { Remove-Item -Recurse -Force stage }
           New-Item -ItemType Directory -Path stage | Out-Null
           Copy-Item "dist\win-unpacked\*" "stage\" -Recurse -Force
