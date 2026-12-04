@@ -1,22 +1,109 @@
-# Build output
-dist/
-release/
-node_modules/
+# Gloria files
+gloriaTools/
+AGENTS.md
+CLAUDE.md
 
-# Runtime data.
-#
-# DATA_ROOT in main.js is the app directory during development (an asar is
-# read-only, so a packaged build writes under userData instead), which means a
-# dev run writes all of this into the project. None of it is source: it holds
-# the scrape cache, the queue, the download manifest, past searches and
-# partially-transferred files.
-state/
-logs/
-
-# A copy of an old Electron userData directory, cookies and all.
-carmenBAK/
-
-# OS noise
-Thumbs.db
+# OS files
 .DS_Store
+.DS_Store?
+Thumbs.db
+Desktop.ini
+
+# Editors and IDEs
+.idea/
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.swp
+*.swo
+*~
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+temp/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Node.js / JavaScript / TypeScript
+node_modules/
+.npm/
+.pnpm-store/
+.npm-debug.log*
+.yarn/*
+!.yarn/patches/
+!.yarn/plugins/
+!.yarn/releases/
+!.yarn/versions/
+dist/
+
+# Rust / Tauri
+/target/
+src-tauri/target/
+src-tauri/gen/
+stage/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.python-version
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# .NET / C#
+bin/
+obj/
+*.pdb
+*.cache
+
+# C / C++ / CMake
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Java / Kotlin / Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.class
+*.jar
+*.war
+*.ear
+
+# Test and coverage output
+coverage/
+.nyc_output/
+
+# --- Repo-specific (kept by Brain) ---
+release/
+state/
+carmenBAK/
 [Dd]esktop.ini
