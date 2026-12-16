@@ -4,6 +4,7 @@ const fs = require('fs');
 const readline = require('readline');
 
 const crypto = require('crypto');
+const { isInside, isCarmenLeftover } = require('./src/engine/paths.cjs');
 
 // Suppress internal Chromium network/STUN stderr spam
 app.commandLine.appendSwitch('log-level', '3');
@@ -388,7 +389,7 @@ const TRANSFERS_FILE = path.join(STATE_DIR, 'transfers.json');
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 const DEFAULT_CONFIG = {
-  downloadPath: null, speedLimitKBps: 0, scanFolderForExisting: true,
+  downloadPath: null, speedLimitKBps: 0,
   // Transfers allowed to keep running after the page that started them has
   // moved on to the next search. 0 = a page waits for its own file. A worker
   // waiting at this cap can detach as soon as any existing transfer completes.
@@ -671,7 +672,9 @@ ipcMain.handle('transfer-resume', (event, itemId) => {
 function loadState() {
   try { fs.mkdirSync(CACHE_DIR, { recursive: true }); } catch (e) { /* reported on first write */ }
   config = Object.assign({}, DEFAULT_CONFIG, readJson(CONFIG_FILE, {}));
-  if (config.scanFolderForExisting === false) config.scanFolderForExisting = true;
+  // The folder scan is always on and has no setting; drop the old key so a
+  // saved `false` from an earlier version cannot read as a working switch.
+  delete config.scanFolderForExisting;
   downloadPath = config.downloadPath || app.getPath('downloads');
   manifest = readJson(MANIFEST_FILE, {}) || {};
   transfers = readJson(TRANSFERS_FILE, {}) || {};
@@ -723,9 +726,9 @@ async function cleanLeftoverPartFiles(dir) {
       if (quitting) return;
       const full = path.join(folder, ent.name);
       if (ent.isDirectory()) { folders.push(full); continue; }
-      if (!ent.isFile() || (!/\.(part|crdownload)$/i.test(ent.name)
-        && !/^\.(?:carmen|lucida)-[a-f0-9-]+\.flac(?:\.[a-f0-9-]+\.metadata|\.arttmp)?$/i.test(ent.name)
-        && !/^cover\.(?:png|jpe?g)\.\d+\.tmp$/i.test(ent.name))) continue;
+      // Carmen's own leftovers only, by name: this folder is often the user's
+      // Downloads, and a bare .part/.crdownload there is a browser's paused download.
+      if (!ent.isFile() || !isCarmenLeftover(ent.name)) continue;
       const key = savePathKey(full);
       if (protectedPaths.has(key) || liveSavePaths.has(key)) continue;
       try {
@@ -969,6 +972,31 @@ ipcMain.handle('http-json', async (event, url) => {
   try { return JSON.parse(text); } catch (e) { throw new Error('bad json from ' + u.hostname); }
 });
 
+// Spotify's embed pages (playlist, album and track metadata).
+//
+// These used to be fetched straight from the renderer on the understanding that
+// Spotify sends a CORS header. It does not (checked 2026-12-16, for both the
+// file:// `null` origin and the dev server's), so every playlist read failed
+// with "Failed to fetch". Same remedy as Deezer above: main is not subject to
+// CORS, and the allowlist is exactly one page shape on one host.
+const SPOTIFY_EMBED = /^\/embed\/(?:playlist|album|track)\/[A-Za-z0-9]+$/;
+ipcMain.handle('spotify-embed', async (event, url) => {
+  let u;
+  try { u = new URL(String(url)); } catch (e) { throw new Error('bad url'); }
+  if (u.protocol !== 'https:' || u.hostname !== 'open.spotify.com' || u.search || u.username || u.password
+      || !SPOTIFY_EMBED.test(u.pathname)) {
+    logEvent('http.blocked', { url: String(url).slice(0, 200) });
+    throw new Error('not a Spotify embed page');
+  }
+  // `redirect: 'error'` for the same reason as http-json: the check above runs once.
+  const res = await net.fetch(u.href, { redirect: 'error', signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
+  // Status and Retry-After go back as-is: the caller owns 404/429/5xx handling
+  // and its backoff, exactly as it did when it fetched the page itself.
+  const ok = res.status >= 200 && res.status < 300;
+  const text = ok ? await boundedText(res, u.hostname) : (await res.body?.cancel(), '');
+  return { status: res.status, retryAfter: res.headers.get('retry-after'), text };
+});
+
 const MEDIA_HOSTS = /(^|\.)(soundcloud\.com|snd\.sc|youtube\.com|youtu\.be|music\.youtube\.com)$/i;
 let catalogTransport;
 ipcMain.handle('catalog-read', async (_event, { url, cursor }) => {
@@ -1136,9 +1164,10 @@ const mediaTransfers = new Map();
 // The manifest is the authority: it records the real save path, so an existing
 // file is a fact rather than a guess, and a file the user has since deleted
 // correctly downloads again. The folder scan below only exists for files this app
-// never recorded (an older version, a manual copy) and is off by default -
-// matching on a filename can only ever be a guess, and a wrong guess silently
-// skips a track the user wanted.
+// never recorded (an older version, a manual copy). It always runs, but a
+// filename is only ever a guess - and a wrong guess silently skips a track the
+// user wanted - so every scan hit is re-checked against the file's own tags
+// (checkDownloadIdentity) before it counts.
 // ---------------------------------------------------------------------------
 const AUDIO_EXT = /\.flac$/i;
 
@@ -1186,7 +1215,7 @@ function folderFor(folderName) {
   }).filter(Boolean);
   if (!segments.length) return root;
   const candidate = path.resolve(root, ...segments);
-  if (candidate !== root && !candidate.startsWith(root + path.sep)) return path.join(root, '_');
+  if (!isInside(root, candidate)) return path.join(root, '_');
   return candidate;
 }
 
@@ -1382,7 +1411,7 @@ ipcMain.handle('downloads-check', async (event, list, opts) => {
   const checks = list || [];
   // Startup must use durable completions or interrupted-transfer records. An
   // untracked, truncated audio file cannot be proven complete by a folder scan.
-  const scan = !opts?.restore && opts?.scan !== false && (opts?.scan !== undefined ? !!opts.scan : config.scanFolderForExisting !== false);
+  const scan = !opts?.restore && opts?.scan !== false && (opts?.scan !== undefined ? !!opts.scan : true);
   const pendingKeys = typeof transferProtectedPaths === 'function'
     ? transferProtectedPaths()
     : new Set(Object.values(transfers).flatMap(t => [t?.savePath, t?.ctx?.finalPath].filter(Boolean).map(savePathKey)));
@@ -1955,10 +1984,24 @@ ipcMain.handle('get-download-path', () => {
 // from scraped content. An earlier version handed it straight to net.request -
 // no protocol or private-host check, no response cap, and no timeout, so a
 // connection that never answered left the renderer's promise pending forever.
+// The promise is cached, not the module: callers arriving mid-import share it,
+// and nothing is assigned after an await (lint: require-atomic-updates).
 let networkGuardModule = null;
-async function getNetworkGuard() {
-  if (!networkGuardModule) networkGuardModule = await import('./src/engine/network-guard.mjs');
+function getNetworkGuard() {
+  if (!networkGuardModule) networkGuardModule = import('./src/engine/network-guard.mjs');
   return networkGuardModule;
+}
+
+// Resolve with Chromium's own resolver - the one net.fetch uses next - so the
+// guard and the request share its host cache. Two independent lookups (Node's
+// dns, then Chromium's) were a DNS-rebinding window: public for the check,
+// loopback for the fetch. Falls back to Node's resolver on an Electron without
+// resolveHost, which is the old behaviour.
+async function chromiumLookup(host) {
+  const ses = session.defaultSession;
+  if (typeof ses?.resolveHost !== 'function') return require('dns').promises.lookup(host, { all: true });
+  const resolved = await ses.resolveHost(host);
+  return (resolved?.endpoints || []).map((e) => ({ address: e.address, family: e.family }));
 }
 
 ipcMain.handle('download-artwork', async (event, { url, suggestedName }) => {
@@ -1966,7 +2009,7 @@ ipcMain.handle('download-artwork', async (event, { url, suggestedName }) => {
   let u;
   try { u = new URL(String(url)); } catch (e) { return { ok: false, error: 'Not a valid artwork URL.' }; }
   const { isSafePublicHost } = await getNetworkGuard();
-  if (u.protocol !== 'https:' || !(await isSafePublicHost(u.hostname))) {
+  if (u.protocol !== 'https:' || !(await isSafePublicHost(u.hostname, chromiumLookup))) {
     logEvent('artwork.blocked', { host: u.hostname, protocol: u.protocol, via: 'save-as' });
     return { ok: false, error: 'That artwork URL is not allowed.' };
   }
@@ -2240,7 +2283,7 @@ async function safeFetchImage(initialUrl, maxBytes = MAX_ARTWORK_BYTES, timeoutM
   const maxRedirects = 5;
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const isBlocked = guard
-      ? !(await guard.isSafePublicHost(currentUrl.hostname))
+      ? !(await guard.isSafePublicHost(currentUrl.hostname, chromiumLookup))
       : (typeof PRIVATE_HOST !== 'undefined' ? PRIVATE_HOST.test(currentUrl.hostname) : false);
     if (currentUrl.protocol !== 'https:' || isBlocked) {
       throw new Error(`Insecure or private host blocked: ${currentUrl.hostname}`);
@@ -2448,7 +2491,7 @@ function handleWillDownload(event, item, webContents) {
     if (!resumedPath) {
       const root = path.resolve(downloadPath);
       const resolved = path.resolve(savePath);
-      if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+      if (!isInside(root, resolved)) {
         logEvent('download.path.rejected', { file: fileName, savePath: resolved });
         savePath = path.join(root, fileName);
       } else {
@@ -2884,8 +2927,12 @@ function createWindow() {
   // The main window shows the app's own UI and nothing else, ever. It runs with
   // Node integration and no context isolation, so a navigation away from local
   // content would hand full Node to whatever it landed on. Pin it.
+  // Only the app's own page: any file: URL used to pass, and dropping an .html
+  // file onto the window is a file: navigation into this Node-enabled context.
+  const ownPage = require('url').pathToFileURL(built).href;
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    const ok = /^file:/i.test(url) || url.startsWith('http://localhost:5173');
+    const ok = String(url).split('#')[0] === ownPage
+      || (!!process.env.LF_DEV && /^http:\/\/localhost:5173(?:\/|$)/.test(url));
     if (ok) return;
     event.preventDefault();
     logEvent('window.navigation.blocked', { url: String(url || '').slice(0, 200) });
@@ -3102,6 +3149,17 @@ if (!isPrimaryInstance) {
 }
 app.on('second-instance', () => showWindow());
 
+const hardenedSessions = new WeakSet();
+function denyPermissions(ses) {
+  if (!ses || hardenedSessions.has(ses)) return;
+  hardenedSessions.add(ses);
+  ses.setPermissionRequestHandler((contents, permission, callback) => {
+    logEvent('page.permission.denied', { permission, url: safeUrl(contents) });
+    callback(false);
+  });
+  ses.setPermissionCheckHandler(() => false);
+}
+
 app.whenReady().then(() => {
   if (!isPrimaryInstance) return;
   openLog();
@@ -3111,7 +3169,6 @@ app.whenReady().then(() => {
     downloadPath,
     stateDir: STATE_DIR,
     speedLimitKBps: config.speedLimitKBps,
-    scanFolderForExisting: config.scanFolderForExisting,
     manifestEntries: Object.keys(manifest).length,
     electron: process.versions.electron,
     chrome: process.versions.chrome,
@@ -3123,6 +3180,10 @@ app.whenReady().then(() => {
   // app.on('activate') can call createWindow again and would otherwise
   // double-register this listener, doubling every download side effect.
   session.defaultSession.on('will-download', handleWillDownload);
+  // Electron grants every permission request unless told otherwise, and the
+  // worker webviews are third-party pages (and their ads). The app needs none.
+  denyPermissions(session.defaultSession);
+  app.on('session-created', denyPermissions);
   const { installSourceObserver } = require('./src/engine/source-response.cjs');
   installSourceObserver(session.defaultSession.webRequest, id => pendingContexts.get(id), response => {
     logEvent('source.http.warn', response);
@@ -3158,6 +3219,8 @@ app.whenReady().then(() => {
 // ---------------------------------------------------------------------------
 let flushing = null;
 let flushed = false;
+const FINALIZE_QUIT_MS = 10000;
+const FLUSH_ACK_MS = 2000;
 
 function flushAllState() {
   if (flushing) return flushing;
@@ -3171,11 +3234,28 @@ function flushAllState() {
       if (rec.ctx && rec.savePath) rememberTransfer(rec.item, rec.ctx, rec.savePath);
     });
     try {
-      await Promise.all([...finalizingDownloads]);
+      // Bounded: finalizing can fetch artwork (15s a hop, several hops), and a
+      // quit must not wait on the network. Anything still finalizing keeps its
+      // transfers.json record and is picked up again on the next launch.
+      let finTimer;
+      const settled = await Promise.race([
+        Promise.all([...finalizingDownloads]).then(() => true),
+        new Promise((resolve) => { finTimer = setTimeout(() => resolve(false), FINALIZE_QUIT_MS); }),
+      ]);
+      clearTimeout(finTimer);
+      if (!settled) logEvent('state.flush.finalizeTimeout', { pending: finalizingDownloads.size });
       // Ask the renderer for its final queue snapshot AFTER finalizingDownloads
-      // settle so newly completed tracks are reflected in queue.json.
-      toUI('flush-state');
-      await new Promise((r) => setTimeout(r, 400));
+      // settle so newly completed tracks are reflected in queue.json. It answers
+      // once its queue-save is sent; IPC from one renderer is ordered, so the
+      // write is already queued in stateWrites when the answer arrives. The
+      // timeout covers a renderer that is gone or hung.
+      await new Promise((resolve) => {
+        if (!mainWindow || mainWindow.isDestroyed()) { resolve(); return; }
+        const done = () => { clearTimeout(timer); ipcMain.removeListener('flush-state-done', done); resolve(); };
+        const timer = setTimeout(done, FLUSH_ACK_MS);
+        ipcMain.on('flush-state-done', done);
+        toUI('flush-state');
+      });
       await Promise.all([
         Promise.resolve(saveTransfers.flush()),
         Promise.resolve(saveManifest.flush()),

@@ -74,6 +74,7 @@
       "src/engine/public-catalog.mjs",
       "src/engine/matching.mjs",
       "src/engine/source-response.cjs",
+      "src/engine/paths.cjs",
       "dist/**/*",
       "build/icon.png",
       "build/tray.png",

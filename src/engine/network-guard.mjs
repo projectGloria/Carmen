@@ -3,6 +3,16 @@ import dns from 'node:dns/promises';
 
 export const PRIVATE_HOST = /^(localhost$|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.|\[?::1\]?$|\[?f[cd])/i;
 
+const PRIVATE_V6 = new net.BlockList();
+PRIVATE_V6.addAddress('::', 'ipv6');                 // unspecified
+PRIVATE_V6.addAddress('::1', 'ipv6');                // loopback
+PRIVATE_V6.addSubnet('::ffff:0:0', 96, 'ipv6');      // IPv4-mapped forms the parser above did not unwrap
+PRIVATE_V6.addSubnet('64:ff9b::', 96, 'ipv6');       // NAT64: can reach internal IPv4
+PRIVATE_V6.addSubnet('fc00::', 7, 'ipv6');           // unique local
+PRIVATE_V6.addSubnet('fe80::', 10, 'ipv6');          // link-local
+PRIVATE_V6.addSubnet('fec0::', 10, 'ipv6');          // deprecated site-local
+PRIVATE_V6.addSubnet('ff00::', 8, 'ipv6');           // multicast
+
 export function isPrivateIp(ip) {
   if (!ip || typeof ip !== 'string') return true;
   let target = ip.trim().replace(/^\[|\]$/g, '');
@@ -37,13 +47,9 @@ export function isPrivateIp(ip) {
     );
   }
   if (net.isIPv6(target)) {
-    const norm = target.toLowerCase();
-    return (
-      norm === '::1' || norm === '::' ||
-      norm.startsWith('fc') || norm.startsWith('fd') || // Unique Local Address (ULA)
-      norm.startsWith('fe80') || // Link-local
-      norm.startsWith('ff') // Multicast
-    );
+    // Matched by address, not by spelling: "0:0:0:0:0:0:0:1" and "0::1" are
+    // loopback too, and a string prefix check let them through.
+    try { return PRIVATE_V6.check(target, 'ipv6'); } catch { return true; }
   }
   return true; // Not a valid IP, treat as unsafe
 }

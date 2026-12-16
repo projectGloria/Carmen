@@ -4,6 +4,7 @@ import { EventEmitter, getEventListeners } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import paths from '../src/engine/paths.cjs';
 import { Controller } from '../src/engine/controller.mjs';
 import { DownloadTracker } from '../src/engine/electron-bridge.mjs';
 import { Pool } from '../src/engine/pool.mjs';
@@ -346,8 +347,11 @@ test('debounce still writes under a steady stream of calls (maxWait)', async () 
   let writes = 0;
   const save = sandbox.debounced(() => { writes++; }, 40, 120);
   // A call every 20ms would reset a plain 40ms trailing debounce for ever.
+  // 600ms, not 300: under a loaded full-suite run timers slip enough that a
+  // 300ms window (maxWait 120) sometimes fit only one write - a flaky test,
+  // not a debounce bug.
   const started = Date.now();
-  while (Date.now() - started < 300) {
+  while (Date.now() - started < 600) {
     save();
     await new Promise(resolve => setTimeout(resolve, 20));
   }
@@ -386,7 +390,7 @@ function downloadHarness({ repair = async () => null, valid = true, artwork = tr
   const sandbox = {
     path, Date, process, crypto: { randomUUID: () => String(Math.random()) }, providerDownloads: new Map(), MEDIA_HOSTS: /soundcloud|youtube/,
     WINDOWS_RESERVED: /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i,
-    downloadPath: path.resolve('downloads'),
+    downloadPath: path.resolve('downloads'), isInside: paths.isInside,
     pendingContexts: new Map(), liveSavePaths: new Map(), liveItems: new Set(), finalizingDownloads: new Set(), finalizingItems: new Map(),
     manifest: {}, quitting: false, URL,
     fs: { existsSync: file => files.has(file), mkdirSync() {}, unlinkSync: file => files.delete(file), statSync: () => ({ size: 42 }), promises: { unlink: async file => files.delete(file), link: async (_from, to) => { if (files.has(to)) throw new Error('Destination exists'); files.add(to); } } },

@@ -128,9 +128,24 @@ function makeScraper() {
   };
 }
 
-// Playlist import. `fetch` reaches the public embed endpoints directly; Deezer's
-// API goes through the main process, which is not subject to CORS.
+// Spotify's embed pages carry no CORS header, so the renderer cannot read them
+// itself; main fetches them (allowlisted) and this hands the result back in the
+// shape spotify-metadata.mjs expects from fetch(). Timeouts live in main.
+const spotifyFetch = async (url) => {
+  const { status, retryAfter, text } = await ipc.invoke('spotify-embed', url);
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    headers: { get: (name) => (String(name).toLowerCase() === 'retry-after' ? retryAfter : null) },
+    body: null,
+    text: async () => text,
+  };
+};
+
+// Playlist import. Spotify's embed pages and Deezer's API both go through the
+// main process, which is not subject to CORS.
 export const sources = createSources({
+  fetch: isElectron ? spotifyFetch : undefined,
   catalogRead: isElectron ? (url, cursor) => ipc.invoke('catalog-read', { url, cursor }) : null,
   httpJson: (url) => (ipc ? ipc.invoke('http-json', url) : Promise.reject(new Error('unavailable'))),
   scraper: isElectron ? makeScraper() : null,

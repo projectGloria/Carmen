@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import paths from '../src/engine/paths.cjs';
 import { Controller } from '../src/engine/controller.mjs';
 import { attachPersistence } from '../src/engine/renderer-integration.mjs';
 
@@ -112,18 +113,21 @@ test('resume records retain ISRC and duration for final recording validation', (
 
 test('startup cleanup keeps resumable and new partials while asynchronously removing old orphans', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'carmen-cleanup-'));
+  const resume = '.carmen-0a1b.flac', fresh = '.carmen-2c3d.flac.crdownload', orphan = 'nested/.carmen-4e5f.flac.arttmp';
+  // A browser's paused downloads share the default download folder (Downloads).
+  const foreign = ['firefox-video.mp4.part', 'nested/installer.exe.crdownload'];
   try {
     await fs.mkdir(path.join(root, 'nested'));
-    for (const name of ['resume.part', 'new.crdownload', 'nested/orphan.part', 'music.flac']) await fs.writeFile(path.join(root, name), 'data');
-    for (const name of ['resume.part', 'nested/orphan.part']) await fs.utimes(path.join(root, name), new Date(0), new Date(0));
+    for (const name of [resume, fresh, orphan, 'music.flac', ...foreign]) await fs.writeFile(path.join(root, name), 'data');
+    for (const name of [resume, orphan, ...foreign]) await fs.utimes(path.join(root, name), new Date(0), new Date(0));
     const scope = { fs: { promises: fs }, path, quitting: false, SESSION_START: Date.now() - 1000,
-      transfers: { song: { savePath: path.join(root, 'resume.part') } }, liveSavePaths: new Map(),
-      savePathKey: file => path.resolve(file).toLowerCase(), logEvent() {},
+      transfers: { song: { savePath: path.join(root, resume) } }, liveSavePaths: new Map(),
+      savePathKey: file => path.resolve(file).toLowerCase(), logEvent() {}, isCarmenLeftover: paths.isCarmenLeftover,
     };
     vm.runInNewContext(mainSource.slice(mainSource.indexOf('async function cleanLeftoverPartFiles('), mainSource.indexOf('/**\n * Drop manifest entries')), scope);
     await scope.cleanLeftoverPartFiles(root);
-    await fs.access(path.join(root, 'resume.part')); await fs.access(path.join(root, 'new.crdownload')); await fs.access(path.join(root, 'music.flac'));
-    await assert.rejects(fs.access(path.join(root, 'nested/orphan.part')), { code: 'ENOENT' });
+    for (const name of [resume, fresh, 'music.flac', ...foreign]) await fs.access(path.join(root, name));
+    await assert.rejects(fs.access(path.join(root, orphan)), { code: 'ENOENT' });
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 

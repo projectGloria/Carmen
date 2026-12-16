@@ -59,9 +59,19 @@ jobs:
         shell: pwsh
         run: npm ci
 
+      - name: Lint and test
+        shell: pwsh
+        run: |
+          npm run lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+
+      # `npm run pack` builds the icons and the Vite UI (dist/) before packaging.
+      # Calling electron-builder directly skips both and ships an app with no UI.
+      # Output goes to release/ (package.json build.directories.output), not dist/.
       - name: Build Electron app
         shell: pwsh
-        run: npx electron-builder --win --x64 --dir --publish never
+        run: npm run pack -- --win --x64 --publish never
 
       - name: Stage application payload
         shell: pwsh
@@ -69,7 +79,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           if (Test-Path stage) { Remove-Item -Recurse -Force stage }
           New-Item -ItemType Directory -Path stage | Out-Null
-          Copy-Item "dist\win-unpacked\*" "stage\" -Recurse -Force
+          Copy-Item "release\win-unpacked\*" "stage\" -Recurse -Force
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

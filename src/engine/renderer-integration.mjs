@@ -477,6 +477,9 @@ export function attachPersistence(controller, ipcRenderer, log = () => {}) {
   const onFlush = () => {
       if (timer) { clearTimeout(timer); timer = null; }
       save();
+      // Every flush-state listener (this one and the library sync) runs in the
+      // same emit; acknowledging after them tells main the snapshots are sent.
+      queueMicrotask(() => ipcRenderer.send?.('flush-state-done'));
   };
   if (typeof ipcRenderer.on === 'function') ipcRenderer.on('flush-state', onFlush);
 

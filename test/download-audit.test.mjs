@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import paths from '../src/engine/paths.cjs';
 import { Controller } from '../src/engine/controller.mjs';
 import { attachPersistence, startEngine, normalizeQueueSnapshot } from '../src/engine/renderer-integration.mjs';
 import { score, isAcceptable, injectableScorer } from '../src/engine/matching.mjs';
@@ -243,7 +244,8 @@ test('downloads-check scans all subfolders recursively and addProfile/checkExist
     const sandbox = {
       fs, Buffer, path, nativeImage: { createFromBuffer: bytes => ({ isEmpty: () => bytes[0] !== 137 }) },
       downloadPath: temp,
-      config: { scanFolderForExisting: true },
+      config: {},
+      isInside: paths.isInside,
       transfers: {},
       manifest: {},
       liveSavePaths: new Map(),
