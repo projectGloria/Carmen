@@ -78,7 +78,15 @@ function toQueueItem({ title, artist, album, image, folderName, group, mediaUrl,
     searchQuery: buildSearchQuery(title, artist),
     searchVariants: buildSearchVariants(title, artist, album || ''),
     key: `${folderName || ''}|${title}|${artist}`.toLowerCase(),
+    // The song itself, whatever folder it is filed under. Two playlists that
+    // share a track have two keys (one per folder) and one songKey, which is
+    // what lets the song download once and be copied into the other folder.
+    songKey: songKeyFor({ isrc, service: service || originalService, trackId, title, artist }),
   };
+}
+
+function songKeyFor(fields) {
+  try { return trackKey(fields); } catch { return null; }
 }
 
 function formatDuration(seconds) {
@@ -100,7 +108,7 @@ function previewError(out) {
 }
 
 async function withoutExisting(items) {
-  if (!isElectron || !items.length) return { items, skipped: 0, guessed: 0 };
+  if (!isElectron || !items.length) return { items, skipped: 0, guessed: 0, copied: 0 };
   // Covers must also be restored when every audio file is already on disk.
   const artwork = new Map();
   for (const item of items) {
@@ -108,7 +116,7 @@ async function withoutExisting(items) {
   }
   for (const [folderName, url] of artwork) ipc.send('playlist-artwork-sync', { folderName, url });
   try {
-    const checks = await ipc.invoke('downloads-check', items.map((i) => ({ key: i.key, folderName: i.folderName, title: i.title, artist: i.artist, durationSec: i.durationSec, isrc: i.isrc })));
+    const checks = await ipc.invoke('downloads-check', items.map((i) => ({ key: i.key, songKey: i.songKey || null, folderName: i.folderName, title: i.title, artist: i.artist, durationSec: i.durationSec, isrc: i.isrc })));
     return {
       items: items.filter((_, i) => !(checks[i] && checks[i].done)),
       skipped: checks.filter((r) => r && r.done).length,
@@ -119,8 +127,10 @@ async function withoutExisting(items) {
       // appeared, which is the wrong way round: the guess is the one worth
       // saying out loud.
       guessed: checks.filter((r) => r && r.done && r.via === 'scan').length,
+      // Already downloaded for another playlist: copied into this folder.
+      copied: checks.filter((r) => r && r.done && r.via === 'copied').length,
     };
-  } catch { return { items, skipped: 0, guessed: 0 }; }
+  } catch { return { items, skipped: 0, guessed: 0, copied: 0 }; }
 }
 
 function EmptyArtwork({ kind = 'track' }) {
@@ -414,7 +424,7 @@ export default function AddView({ onToast }) {
   const safeFolder = folder.trim() ? sanitizeFolder(folder.trim()) : null;
 
   const queueItems = async (items, label, quiet = false, explicitOpts = {}) => {
-    const { items: keep, skipped, guessed } = await withoutExisting(items);
+    const { items: keep, skipped, guessed, copied } = await withoutExisting(items);
     const controller = getController();
     const n = controller.add(keep, explicitOpts);
     const dupes = (controller.lastAdd && controller.lastAdd.duplicates) || 0;
@@ -426,17 +436,22 @@ export default function AddView({ onToast }) {
     const guessNote = guessed
       ? ` ${guessed} matched a similarly named file already in the folder.`
       : '';
+    // A song shared with another playlist is downloaded once; say where the
+    // rest went, or the folder looks like it is missing tracks.
+    const shared = (controller.lastAdd && controller.lastAdd.shared) || 0;
+    const copyNote = (copied ? ` ${copied} already downloaded for another playlist — copied in.` : '')
+      + (shared ? ` ${shared} shared with a playlist still downloading — copied when ${shared === 1 ? 'it finishes' : 'they finish'}.` : '');
     if (quiet) return n;
     const verb = explicitOpts.priority ? 'Prioritized' : 'Added';
     const dest = explicitOpts.priority ? 'at the top of the queue' : 'to the queue';
     if (n === 1) {
       const item = keep[0];
-      onToast(`${verb} “${item.title}”${item.artist ? ` by ${item.artist}` : ''} ${dest}.${dupeNote}${guessNote}`);
+      onToast(`${verb} “${item.title}”${item.artist ? ` by ${item.artist}` : ''} ${dest}.${dupeNote}${guessNote}${copyNote}`);
     } else if (n > 1) {
-      onToast(`${verb} ${n} tracks${label ? ` from ${label}` : ''} ${dest}.${dupeNote}${guessNote}`);
+      onToast(`${verb} ${n} tracks${label ? ` from ${label}` : ''} ${dest}.${dupeNote}${guessNote}${copyNote}`);
     }
     else if (dupes) onToast(`Already queued.${dupeNote}`);
-    else if (skipped) onToast(`${skipped === 1 ? 'That track is' : 'Those tracks are'} already downloaded.${guessNote}`);
+    else if (skipped) onToast(`${skipped === 1 ? 'That track is' : 'Those tracks are'} already downloaded.${guessNote}${copyNote}`);
     else onToast('Nothing new was added.');
     return n;
   };

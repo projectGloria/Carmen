@@ -55,6 +55,25 @@ export function identityKey(item) {
   return item && item.key ? String(item.key).toLowerCase() : null;
 }
 
+/**
+ * The song an entry is, whatever folder it is filed under. `identityKey` is per
+ * folder, so two playlists sharing a song have two of those and one of these:
+ * the song is downloaded once and the other folders get a copy of the file
+ * (the main process copies it when the later entry's existing-file check runs).
+ * Only the queue-item builder sets it. Nothing is guessed here for entries
+ * without one (queues saved by an older version): two different tracks that
+ * merely share a title would otherwise wait on each other and one would end up
+ * as a copy of the other.
+ */
+export function songKeyOf(item) {
+  return (item && item.songKey) || null;
+}
+
+function folderLabel(rec) {
+  const folder = rec && rec.item && (rec.item.groupName || rec.item.folderName);
+  return folder ? `“${String(folder).split('/').pop()}”` : 'another playlist';
+}
+
 /** What a detached transfer's ending means to the chain. */
 function transferResult(done) {
   if (!done) return { outcome: 'no-download-started' };
@@ -120,6 +139,9 @@ export class Controller {
     // identity -> id, so the same song appearing twice in a playlist is queued
     // once. Item ids are per-entry, so they cannot answer this on their own.
     this.keys = new Map();
+    // songKey -> id of the entry that downloads that song. Every other entry
+    // with the same song waits for it (rec.copyOf) and then copies its file.
+    this.songs = new Map();
     this.tracks = new Map(); // trackKey -> trackRecord
     this.playlists = new Map(); // playlistId -> { id, name, file, trackKeys: [], profileId }
     this.profiles = new Map(); // profileId -> profileMeta
@@ -461,9 +483,44 @@ export class Controller {
       this._libraryVersion++;
     }
     this._emit(rec);
+    if (this._isTerminal(status) && !this._isTerminal(prevStatus)) this._releaseWaiters(rec, status === COMPLETED);
   }
 
   _isTerminal(s) { return s === COMPLETED || s === SKIPPED || s === CANCELLED; }
+
+  /** The entry still downloading `song` for someone else, if there is one. */
+  _livePrimary(song, selfId) {
+    const id = this.songs.get(song);
+    if (!id || id === selfId) return null;
+    const rec = this.items.get(id);
+    if (!rec || this._isTerminal(rec.status)) return null;
+    return rec;
+  }
+
+  /**
+   * The entry downloading a shared song has finished, failed or gone. Its
+   * waiters go back into the queue: after a success their existing-file check
+   * finds the song and copies it into their own folder; after a failure the
+   * first to run takes over the download and the rest wait for it instead.
+   */
+  _releaseWaiters(rec, succeeded) {
+    const id = rec && rec.item && rec.item.id;
+    const song = rec && rec.item && rec.item.songKey;
+    if (!song || this.songs.get(song) !== id) return;
+    this.songs.delete(song);
+    const ready = [];
+    for (const r of this.items.values()) {
+      if (r.copyOf !== id) continue;
+      r.copyOf = null;
+      if (r.status !== QUEUED) continue;
+      r.statusText = succeeded ? `Copying from ${folderLabel(rec)}` : 'Waiting in queue';
+      ready.push(r.item);
+    }
+    if (ready.length) {
+      this.pool.submitFront(ready);
+      this._emit();
+    }
+  }
 
   // ---- queue ---------------------------------------------------------------
 
@@ -523,6 +580,8 @@ export class Controller {
     const fresh = [];
     const prioritizedEntries = [];
     let duplicates = 0;
+    let shared = 0;
+    const toSubmit = [];
     for (const item of list) {
       if (this.items.has(item.id)) continue; // never queue the same track twice
       // A playlist that lists the same song five times is five entries with
@@ -543,6 +602,11 @@ export class Controller {
         this.keys.delete(key); // the original was removed; this entry takes over
       }
       if (key) this.keys.set(key, item.id);
+      // The same song already on its way for another folder: this entry waits
+      // for that one instead of downloading the song a second time.
+      const song = songKeyOf(item);
+      const primary = song ? this._livePrimary(song, item.id) : null;
+      if (song && !primary) this.songs.set(song, item.id);
       item.searchVariants = item.searchVariants && item.searchVariants.length
         ? item.searchVariants
         : buildSearchVariants(item.title, item.artist, item.album);
@@ -554,27 +618,34 @@ export class Controller {
         prioritizedAt: priority ? Date.now() : null,
         tried: [], plan: null, step: null, result: null,
       };
+      if (primary) {
+        rec.copyOf = primary.item.id;
+        if (!startPaused) rec.statusText = `Waiting for ${folderLabel(primary)} to download this song`;
+        shared++;
+        if (priority) this.prioritize(primary.item.id, { preempt });
+      }
       if (priority) {
         prioritizedEntries.push([item.id, rec]);
       } else {
         this.items.set(item.id, rec);
       }
       fresh.push(item);
+      if (!primary) toSubmit.push(item);
     }
     if (prioritizedEntries.length > 0) {
       this.items = new Map([...prioritizedEntries, ...this.items.entries()]);
     }
-    this.lastAdd = { added: fresh.length, duplicates };
+    this.lastAdd = { added: fresh.length, duplicates, shared };
     if (fresh.length) {
       this._retryStopped = false;
       this._retryRound = 0;
       this._emit();
-      if (!startPaused) {
+      if (!startPaused && toSubmit.length) {
         if (priority) {
-          this.pool.submitFront(fresh);
-          if (preempt) this._preemptSlots(Math.min(fresh.length, this.pool.concurrency), new Set(fresh.map((i) => i.id)));
+          this.pool.submitFront(toSubmit);
+          if (preempt) this._preemptSlots(Math.min(toSubmit.length, this.pool.concurrency), new Set(toSubmit.map((i) => i.id)));
         } else {
-          this.pool.submit(fresh);
+          this.pool.submit(toSubmit);
         }
       }
     }
@@ -667,6 +738,8 @@ export class Controller {
       const item = {
         id: key,
         key,
+        // A profile track's key is already the song's identity (trackKey).
+        songKey: key,
         title: meta.title,
         artist: meta.artist,
         album: meta.album,
@@ -1265,6 +1338,7 @@ export class Controller {
       this.items.delete(id);
       const key = identityKey(rec.item);
       if (key && this.keys.get(key) === id) this.keys.delete(key);
+      if (!this._isTerminal(rec.status)) this._releaseWaiters(rec, false);
       removed++;
     }
     if (toCancel.length) this.pool.cancelMany(toCancel);
@@ -1587,6 +1661,25 @@ export class Controller {
     const rec = this._getRecord(item.id);
     if (!rec || rec.status === CANCELLED || rec.status === PAUSED) return;
 
+    // However this entry reached a slot (resume, prioritize, a group action),
+    // it does not download a song another entry is already downloading. The
+    // check and the claim are synchronous, so two waiters released together
+    // cannot both decide they are the one to download it.
+    const song = this.items.get(item.id) === rec ? songKeyOf(item) : null;
+    if (song) {
+      const primary = this._livePrimary(song, item.id);
+      if (primary) {
+        rec.copyOf = primary.item.id;
+        if (rec.status === QUEUED) {
+          rec.statusText = `Waiting for ${folderLabel(primary)} to download this song`;
+          this._emit(rec);
+        }
+        return;
+      }
+      rec.copyOf = null;
+      this.songs.set(song, item.id);
+    }
+
     const services = [...new Set(this.services)];
 
     // A track that comes back after a failed transfer resumes its chain rather
@@ -1620,7 +1713,7 @@ export class Controller {
           service: rec.transferService,
         };
         this.log('done', { id: item.id, name: item.name, via: existing.via || 'existing' });
-        this._set(rec, COMPLETED, 'Downloaded');
+        this._set(rec, COMPLETED, existing.via === 'copied' ? 'Copied from another playlist' : 'Downloaded');
         return;
       }
     }

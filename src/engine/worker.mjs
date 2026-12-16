@@ -206,7 +206,7 @@ export class Worker {
       signal?.throwIfAborted();
       await this.ipc.startProviderDownload({ url: resolved.url, itemId: item.id, service: step.service,
         title: item.title, artist: item.artist, durationSec: item.durationSec, isrc: item.isrc,
-        key: item.key, folderName: item.folderName, artworkUrl: item.groupArtwork,
+        key: item.key, songKey: item.songKey || null, folderName: item.folderName, artworkUrl: item.groupArtwork,
         trackArtworkUrl: resolved.artworkUrl || item.image, originalService: item.originalService });
       signal?.throwIfAborted();
       const done = this.pipeline ? await this.ipc.awaitDownloadStart(item.id, signal) : await this.ipc.awaitDownload(item.id, signal);
@@ -238,6 +238,7 @@ export class Worker {
       artworkUrl: item.groupArtwork,
       trackArtworkUrl: item.artworkPending ? null : (item.image || null),
       key: item.key,
+      songKey: item.songKey || null,
       title: item.title,
       artist: item.artist,
       durationSec: item.durationSec,

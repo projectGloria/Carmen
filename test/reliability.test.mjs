@@ -401,7 +401,7 @@ function downloadHarness({ repair = async () => null, valid = true, artwork = tr
     checkDownloadIdentity: identity,
     ensureDownloadArtwork: async () => artwork,
     partialSize: file => files.has(file) ? 42 : 0,
-    stripOversizedArtwork: repair, saveManifest() {}, writeReport() {},
+    stripOversizedArtwork: repair, saveManifest() {}, writeReport() {}, indexSong() {},
   };
   vm.runInNewContext(excerpt('function savePathKey(', '// ---------------------------------------------------------------------------\n// System tray'), sandbox);
   const item = () => {

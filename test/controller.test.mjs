@@ -111,7 +111,7 @@ test('a playlist listing the same song twice downloads it once', async () => {
   // Two entries, two ids, one identity - which is exactly what a playlist with
   // a repeated track looks like coming out of an import.
   assert.equal(c.add([track('a', { key }), track('b', { key })]), 1);
-  assert.deepEqual(c.lastAdd, { added: 1, duplicates: 1 });
+  assert.deepEqual(c.lastAdd, { added: 1, duplicates: 1, shared: 0 });
   await c.pool.onIdle();
   assert.equal(c.stats.total, 1);
   assert.deepEqual(seen, ['a:qobuz:0']);

@@ -86,7 +86,7 @@ export function startEngine(opts) {
     onTransferFailed: (item, step) => access.cache.delete(access.cacheKey(item, step)),
     checkExisting: typeof ipcRenderer.invoke === 'function'
       ? (item) => ipcRenderer.invoke('downloads-check', [{
-        key: item.key, folderName: item.folderName, title: item.title,
+        key: item.key, songKey: item.songKey || null, folderName: item.folderName, title: item.title,
         artist: item.artist, durationSec: item.durationSec, isrc: item.isrc,
       }], { scan: true }).then((res) => res?.[0] || null).catch(() => null)
       : null,
@@ -101,7 +101,7 @@ export function startEngine(opts) {
     ];
     if (!pending.length) return 0;
     const checks = await ipcRenderer.invoke('downloads-check', pending.map((r) => ({
-      key: r.item.key, folderName: r.item.folderName, title: r.item.title,
+      key: r.item.key, songKey: r.item.songKey || null, folderName: r.item.folderName, title: r.item.title,
       artist: r.item.artist, durationSec: r.item.durationSec, isrc: r.item.isrc,
     })), { scan: true }).catch(() => []) || [];
     let found = 0;
@@ -498,7 +498,7 @@ export function attachPersistence(controller, ipcRenderer, log = () => {}) {
       const resumable = await ipcRenderer.invoke('transfers-resumable', adoptableIds).catch(() => []) || [];
       const byId = new Map(resumable.map(t => [t.itemId, t]));
       const checks = await ipcRenderer.invoke('downloads-check', all.map(i => ({
-        key: i.key, folderName: i.folderName, title: i.title, artist: i.artist, durationSec: i.durationSec, isrc: i.isrc, savePath: i.savePath, bytes: i.bytes,
+        key: i.key, songKey: i.songKey || null, folderName: i.folderName, title: i.title, artist: i.artist, durationSec: i.durationSec, isrc: i.isrc, savePath: i.savePath, bytes: i.bytes,
       })), { restore: true }).catch(() => []) || [];
       let alreadyDone = 0, staySkipped = 0, restored = 0, resumed = 0;
       const toResume = [];

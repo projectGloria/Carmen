@@ -540,7 +540,7 @@ function rememberTransfer(item, ctx, savePath) {
       // Enough of the download context to file the finished file correctly on
       // the next launch: the worker that knew all this is long gone by then.
       ctx: {
-        itemId: ctx.itemId, key: ctx.key || null, folderName: ctx.folderName || null,
+        itemId: ctx.itemId, key: ctx.key || null, songKey: ctx.songKey || null, folderName: ctx.folderName || null,
         title: ctx.title || null, artist: ctx.artist || null, group: ctx.group || null,
         durationSec: ctx.durationSec || null, isrc: ctx.isrc || null,
         service: ctx.service || null, attemptService: ctx.attemptService || null,
@@ -677,6 +677,7 @@ function loadState() {
   delete config.scanFolderForExisting;
   downloadPath = config.downloadPath || app.getPath('downloads');
   manifest = readJson(MANIFEST_FILE, {}) || {};
+  rebuildSongIndex();
   transfers = readJson(TRANSFERS_FILE, {}) || {};
 
   // Bound manifest growth by dropping entries whose file is gone - but not on
@@ -1257,6 +1258,121 @@ function checkDownloaded(q, names = null, scan = false, pendingKeys = null) {
   return { done: false };
 }
 
+// ---------------------------------------------------------------------------
+// One song, many playlists
+//
+// A manifest entry is keyed per folder (a playlist's copy of a song), and also
+// carries the song's own identity (songKey: ISRC, else service id, else artist
+// and title - see src/engine/trackKey.mjs). When a playlist asks for a song
+// another folder already holds, that file is copied in instead of the song being
+// downloaded again. The index only points at candidates: every lookup re-checks
+// the entry and the file, so a stale index entry costs a miss, never a wrong hit.
+// ---------------------------------------------------------------------------
+const songIndex = new Map(); // songKey -> Set<manifest key>
+
+function indexSong(key, rec) {
+  if (!key || !rec || !rec.songKey) return;
+  let keys = songIndex.get(rec.songKey);
+  if (!keys) songIndex.set(rec.songKey, keys = new Set());
+  keys.add(key);
+}
+
+function rebuildSongIndex() {
+  songIndex.clear();
+  for (const [key, rec] of Object.entries(manifest)) indexSong(key, rec);
+}
+
+/** A finished, lossless file of this song anywhere in the library. */
+function findSharedSong(q, isPending) {
+  const keys = q && q.songKey ? songIndex.get(q.songKey) : null;
+  if (!keys) return null;
+  for (const key of keys) {
+    const rec = manifest[key];
+    if (!rec || rec.songKey !== q.songKey || !rec.savePath) { keys.delete(key); continue; }
+    if (['youtube', 'soundcloud'].includes(rec.service) || isPending(rec.savePath)) continue;
+    if (!isValidFlacSync(rec.savePath, rec.bytes)) continue;
+    return { done: true, file: rec.file || path.basename(rec.savePath), savePath: rec.savePath, bytes: rec.bytes || null,
+      service: rec.service || null, sourceUrl: rec.sourceUrl || null, via: 'shared' };
+  }
+  return null;
+}
+
+/**
+ * Put a copy of `hit` (a file in another folder) into q's own folder and record
+ * it as q's download. A file of the same name already there is reused when it
+ * is the same size - an earlier copy whose record was lost - and otherwise the
+ * copy gets a short hash suffix rather than overwriting someone else's file.
+ */
+async function copyIntoFolder(q, hit) {
+  const dir = folderFor(q.folderName);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const source = await fs.promises.stat(hit.savePath);
+  const name = path.basename(hit.savePath);
+  let dest = path.join(dir, name);
+  let reuse = false;
+  const existing = await fs.promises.stat(dest).catch(() => null);
+  if (existing) {
+    if (existing.size === source.size && isValidFlacSync(dest, existing.size)) reuse = true;
+    else {
+      const hash = crypto.createHash('sha1').update(String(q.songKey || q.key || name)).digest('hex').slice(0, 6);
+      dest = path.join(dir, `${name.replace(/\.flac$/i, '')} [${hash}].flac`);
+      if (await fs.promises.stat(dest).catch(() => null)) throw new Error('A different file already has that name');
+    }
+  }
+  if (!reuse) {
+    // Named so cleanLeftoverPartFiles recognises it if the app dies mid-copy.
+    const part = path.join(dir, `.carmen-${crypto.randomUUID()}.flac.part`);
+    try {
+      await fs.promises.copyFile(hit.savePath, part, fs.constants.COPYFILE_EXCL);
+      await fs.promises.rename(part, dest);
+    } finally {
+      await fs.promises.unlink(part).catch(() => {});
+    }
+  }
+  const bytes = source.size;
+  const file = path.basename(dest);
+  if (q.key) {
+    manifest[q.key] = { file, savePath: dest, bytes, at: new Date().toISOString(), service: hit.service || null,
+      sourceUrl: hit.sourceUrl || null, songKey: q.songKey || null, copiedFrom: hit.savePath };
+    indexSong(q.key, manifest[q.key]);
+    saveManifest();
+  }
+  if (q.title) {
+    writeReport(q.folderName, 'downloaded', { title: q.title, artist: q.artist || '', service: hit.service || null,
+      file, bytes, via: 'copied' });
+  }
+  logEvent('download.copied', { from: hit.savePath, to: dest, reused: reuse });
+  return { done: true, file, savePath: dest, bytes, service: hit.service || null, via: 'copied' };
+}
+
+/**
+ * Turn the shared-song hits among `indexes` into files in their own folders.
+ * A hit already in the right folder is just recorded; a copy that fails leaves
+ * the track to download normally.
+ */
+async function settleSharedHits(checks, results, indexes) {
+  const copies = [];
+  for (const i of indexes) {
+    const q = checks[i], res = results[i];
+    if (!q || !q.songKey || !res || !res.done || !res.savePath) continue;
+    if (res.via !== 'shared' && res.via !== 'scan') continue;
+    if (savePathKey(path.dirname(res.savePath)) === savePathKey(folderFor(q.folderName))) {
+      if (res.via === 'shared') res.via = 'manifest';
+      continue;
+    }
+    copies.push([i, q, res]);
+  }
+  // One at a time: two entries for the same folder must not race to one name.
+  const settled = [];
+  for (const [i, q, res] of copies) {
+    settled.push([i, await copyIntoFolder(q, res).catch((e) => {
+      logEvent('download.copy.failed', { from: res.savePath, folder: q.folderName || null, message: e.message });
+      return { done: false }; // a failed copy leaves the track to download normally
+    })]);
+  }
+  for (const [i, value] of settled) results[i] = value;
+}
+
 async function isFlacFileAsync(file) {
   if (!/\.flac$/i.test(file || '')) return false;
   let handle;
@@ -1416,6 +1532,16 @@ ipcMain.handle('downloads-check', async (event, list, opts) => {
     ? transferProtectedPaths()
     : new Set(Object.values(transfers).flatMap(t => [t?.savePath, t?.ctx?.finalPath].filter(Boolean).map(savePathKey)));
   const results = checks.map((q) => checkDownloaded(q, null, false, pendingKeys));
+  // Startup only asks what is on disk under each entry's own record; finding
+  // the song elsewhere (and copying it) is for tracks being queued or run.
+  const shareSongs = !opts?.restore;
+  if (shareSongs) {
+    const isPending = file => pendingKeys.has(savePathKey(file));
+    checks.forEach((q, i) => {
+      if (results[i].done || !q?.songKey) return;
+      results[i] = findSharedSong(q, isPending) || results[i];
+    });
+  }
   const validateIndexes = async (indexes) => {
     for (let start = 0; start < indexes.length; start += 8) {
       const slice = indexes.slice(start, start + 8);
@@ -1437,6 +1563,7 @@ ipcMain.handle('downloads-check', async (event, list, opts) => {
     return results;
   };
   await validateIndexes(checks.map((_, i) => i));
+  if (shareSongs) await settleSharedHits(checks, results, checks.map((_, i) => i));
   if (!scan) return results;
 
   // The folder scan runs only for the tracks the manifest could not answer.
@@ -1485,6 +1612,9 @@ ipcMain.handle('downloads-check', async (event, list, opts) => {
   }
 
   await validateIndexes(wanted);
+  // A scan hit in ANOTHER folder is this song already downloaded for a
+  // different playlist: copy it here rather than leave this folder without it.
+  if (shareSongs) await settleSharedHits(checks, results, wanted);
 
   // A scan hit is a guess the manifest should not have to make twice. Backfill
   // it as a real entry so the NEXT launch (or the next check of this same
@@ -1502,7 +1632,9 @@ ipcMain.handle('downloads-check', async (event, list, opts) => {
     res.bytes = bytes;
     if (!q.key || manifest[q.key]) return;
     manifest[q.key] = { file: res.file, savePath, bytes, at: new Date().toISOString(),
-      service: null, format: path.extname(res.file).slice(1), sourceUrl: null, mediaUrl: null, licenseUrl: null };
+      service: null, format: path.extname(res.file).slice(1), sourceUrl: null, mediaUrl: null, licenseUrl: null,
+      songKey: q.songKey || null };
+    indexSong(q.key, manifest[q.key]);
     backfilled = true;
   });
   if (backfilled) saveManifest();
@@ -2722,7 +2854,8 @@ function handleWillDownload(event, item, webContents) {
             // queue item a given download belonged to.
             if (ctx && ctx.key) {
               manifest[ctx.key] = { file: path.basename(savePath), savePath, bytes: onDisk, at: new Date().toISOString(),
-                service: ctx.attemptService || null, sourceUrl: ctx.sourceUrl || null };
+                service: ctx.attemptService || null, sourceUrl: ctx.sourceUrl || null, songKey: ctx.songKey || null };
+              indexSong(ctx.key, manifest[ctx.key]);
               saveManifest();
             }
             // The folder's own record of where this track came from. Only the main
